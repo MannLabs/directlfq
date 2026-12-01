@@ -367,11 +367,11 @@ def test_single_ion_groups_skip_the_per_group_estimation(monkeypatch):
     per_group_estimation = lfq_protint.calculate_peptide_and_protein_intensities
 
     def counting_estimation(
-        idx, peptide_intensity_df, num_samples_quadratic, min_nonan
+        idx, protein_name, ion_names, peptide_values, num_samples_quadratic, min_nonan
     ):
-        group_sizes.append(len(peptide_intensity_df.index))
+        group_sizes.append(len(ion_names))
         return per_group_estimation(
-            idx, peptide_intensity_df, num_samples_quadratic, min_nonan
+            idx, protein_name, ion_names, peptide_values, num_samples_quadratic, min_nonan
         )
 
     monkeypatch.setattr(
@@ -432,16 +432,13 @@ def test_multiprocessing_pool_is_joined(monkeypatch):
     monkeypatch.setattr(
         lfq_protint, "get_configured_multiprocessing_pool", create_recording_pool
     )
+    # work items as get_protein_workitems yields them: numpy slices, no per-group DataFrame
     input_specification = [
         (
             idx,
-            pd.DataFrame(
-                np.full((3, 2), 20.0),
-                index=pd.MultiIndex.from_tuples(
-                    [(f"prot{idx}", f"ion{ion}") for ion in range(3)],
-                    names=["protein", "ion"],
-                ),
-            ),
+            f"prot{idx}",
+            np.array([f"ion{ion}" for ion in range(3)], dtype=object),
+            np.full((3, 2), 20.0),
             100,
             1,
         )
