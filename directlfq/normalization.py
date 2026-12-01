@@ -131,6 +131,12 @@ def get_bestmatch_pair(distance_matrix, variance_matrix, sample2counts):
 
 
 def create_distance_matrix(samples, metric="median"):
+    if metric in _COMPILED_METRICS:
+        # all pairs in one compiled loop: per pair the same nanmedian / nanvar of the same
+        # difference as calc_distance, without a Python call for each of them
+        return _create_distance_matrix_compiled(
+            np.ascontiguousarray(samples), metric == "variance"
+        )
     num_samples = samples.shape[0]
     distance_matrix = np.full((num_samples, num_samples), np.inf)
     for i in range(num_samples):
@@ -178,10 +184,70 @@ def calc_nanmedian(fcdist):
     return np.nanmedian(fcdist)
 
 
+# metrics whose pairwise distances are computed in compiled loops
+_COMPILED_METRICS = ("median", "variance")
+
+
+@njit
+def _calc_distance_compiled(samples_1, samples_2, use_variance):
+    """calc_distance for the metrics "median" and "variance": the same numba kernels on the same difference."""
+    fcdist = samples_1 - samples_2
+    res = np.nanvar(fcdist) if use_variance else np.nanmedian(fcdist)
+    if np.isnan(res):
+        return np.inf
+    return res
+
+
+@njit
+def _create_distance_matrix_compiled(samples, use_variance):
+    num_samples = samples.shape[0]
+    distance_matrix = np.full((num_samples, num_samples), np.inf)
+    for i in range(num_samples):
+        for j in range(i + 1, num_samples):  # do every comparison once
+            distance_matrix[i, j] = _calc_distance_compiled(
+                samples[i], samples[j], use_variance
+            )
+    return distance_matrix
+
+
+@njit
+def _update_distance_matrix_compiled(
+    distance_matrix, merged_samples, merged_sample_idx, shift_idx, use_variance
+):
+    for i in range(0, merged_sample_idx):  # update rows of distance matrix
+        if distance_matrix[i, merged_sample_idx] == np.inf:
+            continue  # do not compare already merged samples
+        distance_matrix[i, merged_sample_idx] = _calc_distance_compiled(
+            merged_samples[i], merged_samples[merged_sample_idx], use_variance
+        )
+    for j in range(merged_sample_idx + 1, merged_samples.shape[0]):  # update columns
+        if distance_matrix[merged_sample_idx, j] == np.inf:
+            continue
+        distance_matrix[merged_sample_idx, j] = _calc_distance_compiled(
+            merged_samples[merged_sample_idx], merged_samples[j], use_variance
+        )
+    # shifted samples are excluded by setting distance to infinity
+    distance_matrix[shift_idx, :] = np.inf
+    distance_matrix[:, shift_idx] = np.inf
+
+
 def update_distance_matrix(
     distance_matrix, merged_samples, merged_sample_idx, shift_idx, metric="median"
 ):
     "determine the distances to the newly merged sample"
+    if (
+        metric in _COMPILED_METRICS
+        and distance_matrix.flags.c_contiguous
+        and merged_samples.flags.c_contiguous
+    ):
+        _update_distance_matrix_compiled(
+            distance_matrix,
+            merged_samples,
+            int(merged_sample_idx),
+            int(shift_idx),
+            metric == "variance",
+        )
+        return
     for i in range(0, merged_sample_idx):  # update rows of distance matrix
         if (
             distance_matrix[i, merged_sample_idx] == np.inf

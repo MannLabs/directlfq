@@ -21,6 +21,7 @@ import multiprocess
 import logging
 import warnings
 import directlfq.config as config
+from numba import njit
 
 config.setup_logging()
 
@@ -299,13 +300,20 @@ def get_list_with_protein_value_for_each_sample(
     """
     arr = normalized_peptide_profiles
     nonan_counts = np.sum(~np.isnan(arr), axis=0)
-    with warnings.catch_warnings():
-        warnings.simplefilter(
-            "ignore", category=RuntimeWarning
-        )  # all-NaN columns -> NaN
-        intens_vec = np.nanmedian(arr, axis=0)
+    # compiled column medians: np.nanmedian(arr, axis=0) goes through masked arrays for
+    # small inputs, which costs more than the medians themselves when called per group
+    intens_vec = _nanmedian_of_columns(np.ascontiguousarray(arr))
     intens_vec[nonan_counts < min_nonan] = np.nan
     return intens_vec
+
+
+@njit
+def _nanmedian_of_columns(arr):
+    """np.nanmedian(arr, axis=0); an all-NaN column gives NaN."""
+    medians = np.empty(arr.shape[1], dtype=arr.dtype)
+    for column in range(arr.shape[1]):
+        medians[column] = np.nanmedian(arr[:, column])
+    return medians
 
 
 def _cut_peptide_values(peptide_values, ion_names, maximum=100):
