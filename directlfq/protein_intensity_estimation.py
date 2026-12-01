@@ -226,6 +226,8 @@ def get_list_with_multiprocessing(protein_workitems, num_cores):
         protein_workitems,
     )
     pool.close()
+    # Without join, workers still alive at garbage collection are terminated with SIGTERM.
+    pool.join()
     return list_of_tuple_w_protein_profiles_and_shifted_peptides
 
 
