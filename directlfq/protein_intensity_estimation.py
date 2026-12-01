@@ -45,24 +45,113 @@ def estimate_protein_intensities(
     allprots = list(normed_df.index.get_level_values(0).unique())
     LOGGER.info(f"{len(allprots)} lfq-groups total")
 
-    list_of_tuple_w_protein_profiles_and_shifted_peptides = (
-        get_list_of_tuple_w_protein_profiles_and_shifted_peptides(
-            normed_df, num_samples_quadratic, min_nonan, num_cores
+    # A group with one ion needs no ion alignment, so its result follows directly from
+    # its row. Estimating such groups one by one costs a DataFrame and a pickling round
+    # trip each, which dominates the run time when most groups have one ion.
+    is_single_ion = _get_single_ion_row_mask(normed_df)
+    if num_samples_quadratic < 1:
+        # the linear normalization path is not reproduced by the short-cut
+        is_single_ion[:] = False
+    single_ion_df = normed_df[is_single_ion]
+    multi_ion_df = normed_df[~is_single_ion]
+    LOGGER.info(
+        f"{single_ion_df.index.get_level_values(0).nunique()} lfq-groups with a single ion"
+    )
+
+    protein_dfs = []
+    ion_dfs = []
+    if len(multi_ion_df.index) > 0:
+        list_of_tuple_w_protein_profiles_and_shifted_peptides = (
+            get_list_of_tuple_w_protein_profiles_and_shifted_peptides(
+                multi_ion_df, num_samples_quadratic, min_nonan, num_cores
+            )
         )
-    )
-    protein_df = get_protein_dataframe_from_list_of_protein_profiles(
-        list_of_tuple_w_protein_profiles_and_shifted_peptides=list_of_tuple_w_protein_profiles_and_shifted_peptides,
-        normed_df=normed_df,
-    )
+        protein_dfs.append(
+            get_protein_dataframe_from_list_of_protein_profiles(
+                list_of_tuple_w_protein_profiles_and_shifted_peptides=list_of_tuple_w_protein_profiles_and_shifted_peptides,
+                normed_df=normed_df,
+            )
+        )
+        if config.COMPILE_NORMALIZED_ION_TABLE:
+            ion_dfs.append(
+                get_ion_intensity_dataframe_from_list_of_shifted_peptides(
+                    list_of_tuple_w_protein_profiles_and_shifted_peptides,
+                    column_names=normed_df.columns,
+                )
+            )
+    if len(single_ion_df.index) > 0:
+        single_protein_df, single_ion_ion_df = _estimate_single_ion_groups(
+            single_ion_df, min_nonan
+        )
+        protein_dfs.append(single_protein_df)
+        ion_dfs.append(single_ion_ion_df)
+
+    protein_order = pd.Index(allprots)
+    protein_df = _concat_in_protein_order(
+        protein_dfs, protein_df_column_or_level=config.PROTEIN_ID, order=protein_order
+    ).reset_index(drop=True)
     if config.COMPILE_NORMALIZED_ION_TABLE:
-        ion_df = get_ion_intensity_dataframe_from_list_of_shifted_peptides(
-            list_of_tuple_w_protein_profiles_and_shifted_peptides,
-            column_names=normed_df.columns,
+        ion_df = _concat_in_protein_order(
+            ion_dfs, protein_df_column_or_level="protein", order=protein_order
         )
     else:
         ion_df = None
 
     return protein_df, ion_df
+
+
+def _get_single_ion_row_mask(normed_df):
+    """True for the rows of groups with exactly one ion. normed_df is sorted by group."""
+    protein_names = normed_df.index.get_level_values(0).to_numpy()
+    group_starts = find_nameswitch_indices(protein_names)
+    group_sizes = np.diff(group_starts)
+    return np.repeat(group_sizes == 1, group_sizes)
+
+
+def _estimate_single_ion_groups(single_ion_df, min_nonan):
+    """The estimation of calculate_peptide_and_protein_intensities for groups with one ion.
+
+    For one ion, the protein normalization only removes rows with fewer than two values
+    (get_normfacts, if there are at least two samples), and the protein profile is the
+    ion profile: the median over one value is the value, and the scaling factor is 1.
+    A group whose row has no value, or any group if min_nonan > 1, has no profile.
+    """
+    values = single_ion_df.to_numpy(copy=True)
+    if values.shape[1] >= 2:
+        lfqnorm.set_samples_with_only_single_intensity_to_nan(values)
+
+    protein_names = single_ion_df.index.get_level_values(0).to_numpy()
+    ion_names = single_ion_df.index.get_level_values(1).to_numpy()
+
+    has_profile = ~np.isnan(values).all(axis=1)
+    if min_nonan > 1:
+        has_profile[:] = False
+    protein_df = 2 ** pd.DataFrame(
+        values[has_profile],
+        index=pd.Index(protein_names[has_profile], name=config.PROTEIN_ID),
+        columns=single_ion_df.columns,
+    )
+    protein_df = protein_df.replace(np.nan, 0).reset_index()
+
+    ion_df = None
+    if config.COMPILE_NORMALIZED_ION_TABLE:
+        ion_df = pd.DataFrame(np.nan_to_num(2**values))
+        ion_df.columns = single_ion_df.columns
+        ion_df["ion"] = ion_names
+        ion_df["protein"] = protein_names
+        ion_df = ion_df.set_index(["protein", "ion"])
+    return protein_df, ion_df
+
+
+def _concat_in_protein_order(dfs, protein_df_column_or_level, order):
+    """Concatenates the per-part tables and restores the group order of the input."""
+    merged = pd.concat(dfs)
+    if protein_df_column_or_level in merged.columns:
+        protein_names = merged[protein_df_column_or_level]
+    else:
+        protein_names = merged.index.get_level_values(protein_df_column_or_level)
+    position = order.get_indexer(protein_names)
+    return merged.iloc[np.argsort(position, kind="stable")]
 
 
 def get_list_of_tuple_w_protein_profiles_and_shifted_peptides(
