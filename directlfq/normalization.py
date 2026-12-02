@@ -15,6 +15,7 @@ __all__ = [
     "merge_distribs",
     "normalize_dataframe_between_samples",
     "normalize_ion_profiles",
+    "normalize_protein_ion_values",
     "drop_nas_if_possible",
     "calculate_fraction_with_no_NAs",
     "NormalizationManager",
@@ -28,6 +29,7 @@ __all__ = [
 import numpy as np
 import pandas as pd
 import time
+import warnings
 import directlfq.tracefilter as tracefilter
 import logging
 import directlfq.config as config
@@ -129,6 +131,12 @@ def get_bestmatch_pair(distance_matrix, variance_matrix, sample2counts):
 
 
 def create_distance_matrix(samples, metric="median"):
+    if metric in _COMPILED_METRICS:
+        # all pairs in one compiled loop: per pair the same nanmedian / nanvar of the same
+        # difference as calc_distance, without a Python call for each of them
+        return _create_distance_matrix_compiled(
+            np.ascontiguousarray(samples), metric == "variance"
+        )
     num_samples = samples.shape[0]
     distance_matrix = np.full((num_samples, num_samples), np.inf)
     for i in range(num_samples):
@@ -176,10 +184,70 @@ def calc_nanmedian(fcdist):
     return np.nanmedian(fcdist)
 
 
+# metrics whose pairwise distances are computed in compiled loops
+_COMPILED_METRICS = ("median", "variance")
+
+
+@njit
+def _calc_distance_compiled(samples_1, samples_2, use_variance):
+    """calc_distance for the metrics "median" and "variance": the same numba kernels on the same difference."""
+    fcdist = samples_1 - samples_2
+    res = np.nanvar(fcdist) if use_variance else np.nanmedian(fcdist)
+    if np.isnan(res):
+        return np.inf
+    return res
+
+
+@njit
+def _create_distance_matrix_compiled(samples, use_variance):
+    num_samples = samples.shape[0]
+    distance_matrix = np.full((num_samples, num_samples), np.inf)
+    for i in range(num_samples):
+        for j in range(i + 1, num_samples):  # do every comparison once
+            distance_matrix[i, j] = _calc_distance_compiled(
+                samples[i], samples[j], use_variance
+            )
+    return distance_matrix
+
+
+@njit
+def _update_distance_matrix_compiled(
+    distance_matrix, merged_samples, merged_sample_idx, shift_idx, use_variance
+):
+    for i in range(0, merged_sample_idx):  # update rows of distance matrix
+        if distance_matrix[i, merged_sample_idx] == np.inf:
+            continue  # do not compare already merged samples
+        distance_matrix[i, merged_sample_idx] = _calc_distance_compiled(
+            merged_samples[i], merged_samples[merged_sample_idx], use_variance
+        )
+    for j in range(merged_sample_idx + 1, merged_samples.shape[0]):  # update columns
+        if distance_matrix[merged_sample_idx, j] == np.inf:
+            continue
+        distance_matrix[merged_sample_idx, j] = _calc_distance_compiled(
+            merged_samples[merged_sample_idx], merged_samples[j], use_variance
+        )
+    # shifted samples are excluded by setting distance to infinity
+    distance_matrix[shift_idx, :] = np.inf
+    distance_matrix[:, shift_idx] = np.inf
+
+
 def update_distance_matrix(
     distance_matrix, merged_samples, merged_sample_idx, shift_idx, metric="median"
 ):
     "determine the distances to the newly merged sample"
+    if (
+        metric in _COMPILED_METRICS
+        and distance_matrix.flags.c_contiguous
+        and merged_samples.flags.c_contiguous
+    ):
+        _update_distance_matrix_compiled(
+            distance_matrix,
+            merged_samples,
+            int(merged_sample_idx),
+            int(shift_idx),
+            metric == "variance",
+        )
+        return
     for i in range(0, merged_sample_idx):  # update rows of distance matrix
         if (
             distance_matrix[i, merged_sample_idx] == np.inf
@@ -301,6 +369,58 @@ def normalize_ion_profiles(protein_profile_df):
     return df_normed
 
 
+def normalize_protein_ion_values(peptide_values, num_samples_quadratic):
+    """Normalize one protein's ion rows (rows = ions, columns = samples) and return a new array.
+
+    Reproduces the dispatch in ``NormalizationManager._run_normalization`` so the hot
+    path can bypass the class and its label-based MultiIndex round-trips:
+
+    - ``n_ions <= num_samples_quadratic``: every row is normalized together with the
+      quadratic pairwise-shift procedure, in original (ion-name) order.
+    - ``n_ions > num_samples_quadratic``: the ``num_samples_quadratic`` rows with the
+      fewest NaNs are normalized quadratically; the remaining rows are each shifted onto
+      the column-median of those normalized rows.
+
+    The input array is not mutated.
+    """
+    arr = peptide_values.astype(float, copy=True)
+    k = num_samples_quadratic
+
+    # cf. NormalizationManager._normalize_complete_input_quadratic (normalize_ion_profiles):
+    # the quadratic-only path must keep rows in original order -- get_normfacts' pair
+    # selection is order-sensitive, so this branch must not be folded into the sorted split.
+    if arr.shape[0] <= k:
+        sample2shift = get_normfacts(arr)  # mutates single-intensity rows -> NaN
+        return apply_sampleshifts(arr, sample2shift)
+
+    # cf. _determine_subset_rows(): positional k-fewest-NaN quadratic split, linear in original order
+    nan_counts = np.isnan(arr).sum(axis=1)
+    order = np.argsort(nan_counts, kind="stable")
+    q_pos = order[:k]
+    linear_mask = np.ones(arr.shape[0], dtype=bool)
+    linear_mask[q_pos] = False
+    lin_pos = np.flatnonzero(linear_mask)
+
+    # cf. _normalize_quadratic_selection()
+    q_vals = arr[q_pos].copy()
+    sample2shift = get_normfacts(q_vals)  # mutates single-intensity rows -> NaN
+    q_normed = apply_sampleshifts(q_vals, sample2shift)
+    arr[q_pos] = q_normed
+
+    with warnings.catch_warnings():
+        warnings.simplefilter(
+            "ignore", category=RuntimeWarning
+        )  # all-NaN slices -> NaN
+        # cf. _create_reference_sample()
+        reference = np.nanmedian(q_normed, axis=0)
+        # cf. _shift_remaining_dataframe_to_reference_sample()
+        if lin_pos.size:
+            shifts = np.nanmedian(reference - arr[lin_pos], axis=1)
+            arr[lin_pos] = arr[lin_pos] + shifts[:, None]
+
+    return arr
+
+
 def drop_nas_if_possible(df):
     df_nonans = df.dropna(axis=1)
     fraction_nonans = calculate_fraction_with_no_NAs(df, df_nonans)
@@ -366,12 +486,9 @@ class NormalizationManager:
 
     def _determine_sorted_rows(self):
         rows = self.complete_dataframe.index
-        self._rows_sorted_by_number_valid_values = sorted(
-            rows,
-            key=lambda idx: self._get_num_nas_in_row(
-                self.complete_dataframe.loc[idx, :].to_numpy()
-            ),
-        )
+        nan_counts = np.isnan(self.complete_dataframe.to_numpy()).sum(axis=1)
+        order = np.argsort(nan_counts, kind="stable")
+        self._rows_sorted_by_number_valid_values = [rows[i] for i in order]
 
     def _normalize_quadratic_selection(self):
         quadratic_subset_dataframe = self.complete_dataframe.loc[
@@ -506,6 +623,19 @@ class NormalizationManagerProtein(NormalizationManager):
         self._rows_sorted_by_number_valid_values = None
         self._run_normalization()
 
+    def _normalize_quadratic_and_linear(self) -> None:
+        """Delegate the two-tier ion normalization to the shared numpy implementation.
+
+        The base class only dispatches here on the ``n_ions > num_samples_quadratic``
+        branch, which ``normalize_protein_ion_values`` reproduces exactly; the same
+        function backs the numpy hot path in ``protein_intensity_estimation``.
+        """
+        df = self.complete_dataframe
+        arr = normalize_protein_ion_values(
+            df.to_numpy(dtype=float), self._num_samples_quadratic
+        )
+        self.complete_dataframe = pd.DataFrame(arr, index=df.index, columns=df.columns)
+
 
 class SampleShifterLinearToMedian:
     def __init__(self, ion_dataframe):
@@ -538,25 +668,15 @@ class SampleShifterLinear:
             self._ion_dataframe_values = self.ion_dataframe.to_numpy()
 
     def _shift_columns_to_reference_sample(self):
-        num_rows = self._ion_dataframe_values.shape[0]
-        for row_idx in range(num_rows):
-            self._shift_to_reference_sample(row_idx)
-
-    def _shift_to_reference_sample(self, row_idx):
-        distance_to_reference = self._calc_distance(
-            samples_1=self._reference_intensities,
-            samples_2=self._ion_dataframe_values[row_idx, :],
-        )  # reference-sample = distance
-        self.ion_dataframe.iloc[row_idx, :] += distance_to_reference
-
-    @staticmethod
-    def _calc_distance(samples_1, samples_2):
-        distrib = get_fcdistrib(samples_1, samples_2)
-        is_all_nan = np.all(np.isnan(distrib))
-        if is_all_nan:
-            return np.nan
-        else:
-            return np.nanmedian(distrib)
+        with warnings.catch_warnings():
+            warnings.simplefilter(
+                "ignore", category=RuntimeWarning
+            )  # all-NaN rows -> NaN
+            distances = np.nanmedian(
+                self._reference_intensities - self._ion_dataframe_values, axis=1
+            )
+        shifted = self.ion_dataframe.to_numpy() + distances[:, None]
+        self.ion_dataframe.iloc[:, :] = shifted
 
     def _update_ion_dataframe(self):
         self.ion_dataframe.loc[:, :] = self._ion_dataframe_values
